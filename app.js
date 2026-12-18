@@ -21,21 +21,47 @@ function parse(seq) {
   return { notes, total: t };
 }
 
-// YIN perde bulucu. buf: son örnekler (>= 2048+maxLag). Hz döner, bulamazsa 0.
-function yin(buf, sr) {
-  const W = 2048, maxLag = Math.min(Math.floor(sr / 55), buf.length - W), minLag = Math.floor(sr / 2300);
-  const off = buf.length - W - maxLag, d = new Float32Array(maxLag + 1);
-  for (let t = 1; t <= maxLag; t++) { let s = 0; for (let j = 0; j < W; j++) { const x = buf[off + j] - buf[off + j + t]; s += x * x; } d[t] = s; }
-  let run = 0; d[0] = 1;
-  for (let t = 1; t <= maxLag; t++) { run += d[t]; d[t] = run ? d[t] * t / run : 1; }
-  for (let t = minLag; t < maxLag - 1; t++) {
-    if (d[t] < 0.15) {
-      while (t + 1 < maxLag - 1 && d[t + 1] < d[t]) t++;
-      const a = d[t - 1], b = d[t], c = d[t + 1], den = a - 2 * b + c;
-      return sr / (den ? t + (a - c) / (2 * den) : t);
-    }
+// YIN perde bulucu, 90-1100 Hz (G2-C6). buf: son 2048 örnek. Hz ya da null.
+function detectPitch(buf, sampleRate) {
+  let energy = 0;
+  for (const v of buf) energy += v * v;
+  if (Math.sqrt(energy / buf.length) < 0.0007) return null;
+  const min = Math.floor(sampleRate / 1100), max = Math.ceil(sampleRate / 90), size = buf.length - max - 1;
+  const d = [1];
+  for (let tau = 1, sum = 0; tau <= max + 1; tau++) {
+    let diff = 0;
+    for (let i = 0; i < size; i++) diff += (buf[i] - buf[i + tau]) ** 2;
+    sum += diff;
+    d[tau] = sum ? diff * tau / sum : 1;
   }
-  return 0;
+  for (let t = min; t <= max; t++) {
+    if (d[t] >= 0.15) continue;
+    while (t < max && d[t + 1] < d[t]) t++;
+    const a = d[t - 1], b = d[t], c = d[t + 1], curve = a - 2 * b + c;
+    return sampleRate / (t + (curve ? (a - c) / (2 * curve) : 0));
+  }
+  return null;
+}
+// Bir vuruş = bir nota. Aynı nota ancak gerçek sessizlik ya da yeni ses artışından sonra tekrar sayılır.
+// shortcut: sabit ses/kare eşikleri; gerçek klavyede nota ikilenir ya da kaçarsa ayarla.
+function createNoteGate() {
+  let candidate = null, count = 0, last = null, age = 0, low = 0, struck = 0, quiet = 0;
+  return (midi, rms) => {
+    quiet = rms < 0.0004 ? quiet + 1 : 0;
+    if (quiet >= 10) last = null;
+    if (last !== null) {
+      if (++age <= 4) low = rms;
+      else if (struck) { if (--struck === 0) low = rms; }
+      else if (rms >= low * 1.4 && rms >= 0.001) { struck = 8; count = 0; }
+      else low = Math.min(low, rms);
+    }
+    if (midi !== candidate) { candidate = midi; count = 0; }
+    if (midi === null || ++count < 3) return null;
+    // yeni vuruş yoksa aynı nota ya da oktavı, eski sesin sönmesidir
+    if (last !== null && !struck && (midi === last || (Math.abs(midi - last) === 12 && age > 10))) return null;
+    last = midi; age = 0; low = rms; struck = 0;
+    return midi;
+  };
 }
 const hzToMidi = f => Math.round(69 + 12 * Math.log2(f / 440));
 
@@ -73,7 +99,7 @@ const ITEMS = [
 
 const GROUPS = ['Başlangıç', 'Orta', 'İleri', 'Parçalar'];
 
-if (typeof module !== 'undefined') module.exports = { midiOf, lab, labM, parse, yin, hzToMidi, ITEMS };
+if (typeof module !== 'undefined') module.exports = { midiOf, lab, labM, parse, detectPitch, createNoteGate, hzToMidi, ITEMS };
 
 // ---------- arayüz ----------
 if (typeof document !== 'undefined') (function () {
@@ -82,7 +108,7 @@ if (typeof document !== 'undefined') (function () {
     get() { try { return JSON.parse(localStorage.pc || '{}'); } catch (e) { return {}; } },
     set(id, s) { try { const d = this.get(); d[id] = Math.max(d[id] || 0, s); localStorage.pc = JSON.stringify(d); } catch (e) { /* özel mod */ } }
   };
-  const S = { oct: false, sens: 1, mode: 'wait', mic: false, testing: false, mute: false };
+  const S = { oct: false, mode: 'wait', mic: false, testing: false, mute: false };
   let ctx, an, buf, R = null, cur = null, P = null, X = [], spb = 1000, bpm = 60, timers = [], tick = null;
 
   function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = !msg; if (msg) setTimeout(() => { t.hidden = true; }, 5000); }
@@ -98,25 +124,19 @@ if (typeof document !== 'undefined') (function () {
       S.mic = true; loop(); return true;
     } catch (e) { toast('Mikrofon açılamadı. Tarayıcı ayarlarından izin ver (sayfa https ile açılmalı).'); return false; }
   }
-  let slow = 0, lastOn = 0, lastLive = 0;
+  const gate = createNoteGate();
   function loop() {
     an.getFloatTimeDomainData(buf);
-    let s = 0; for (let i = buf.length - 512; i < buf.length; i++) s += buf[i] * buf[i];
-    const r = Math.sqrt(s / 512), now = performance.now(), thr = 0.008 / S.sens;
-    if (!S.mute && r > thr && r > slow * 1.8 + 0.002 && now - lastOn > 120) { lastOn = now; setTimeout(() => readNote(now), 100); }
-    slow = slow * 0.92 + r * 0.08;
-    if (S.testing) {
-      const m = $('#lv'); if (m) m.style.width = Math.min(100, r / thr * 25) + '%';
-      if (r > thr && now - lastLive > 150) { lastLive = now; const f = yin(buf, ctx.sampleRate); if (f) $('#live').textContent = labM(hzToMidi(f)); }
+    const recent = buf.subarray(buf.length - 2048);
+    let e = 0; for (const v of recent) e += v * v;
+    const r = Math.sqrt(e / recent.length), hz = detectPitch(recent, ctx.sampleRate);
+    const midi = gate(hz === null ? null : hzToMidi(hz), r);
+    if (S.mute) { /* Dinle sırasında kendi sesimizi duymayalım */ } else if (midi !== null && midi >= 36 && midi <= 96) {
+      if (S.testing) { const l = $('#live'); if (l) l.textContent = labM(midi); }
+      handle(midi, performance.now() - 60); // ~60 ms: 3 kare onayı + pencere gecikmesi
     }
+    if (S.testing) { const m = $('#lv'); if (m) m.style.width = Math.min(100, Math.sqrt(r) * 300) + '%'; }
     requestAnimationFrame(loop);
-  }
-  function readNote(t) {
-    if (S.mute) return;
-    an.getFloatTimeDomainData(buf);
-    const f = yin(buf, ctx.sampleRate); if (!f) return;
-    const m = hzToMidi(f); if (m < 36 || m > 96) return;
-    handle(m, t);
   }
 
   // --- ses çalma (Dinle) ---
@@ -142,13 +162,11 @@ if (typeof document !== 'undefined') (function () {
     <div class="card"><b>Mikrofon</b>
       <div class="row"><button id="mt">Mikrofonu test et</button><span id="live" class="live">–</span></div>
       <div class="meter"><i id="lv"></i></div>
-      <label>Hassasiyet <input id="sens" type="range" min="0.4" max="4" step="0.1" value="${S.sens}"></label>
       <label><input id="oct" type="checkbox" ${S.oct ? 'checked' : ''}> Oktav fark etmesin (yalnız nota adı)</label>
       <small>Klavyeyi telefona yakın tut, sessiz bir ortamda çal. Tek tek notalar duyulur; aynı anda basılan akorlar algılanmaz.</small></div>` +
       GROUPS.map(g => `<h2>${g}</h2>` + ITEMS.filter(x => x.g === g).map(x =>
         `<button class="item${x === next ? ' next' : ''}" data-id="${x.id}"><span>${x.title}<small>${x.sub}</small></span><em>${'★'.repeat(st[x.id] || 0)}${'☆'.repeat(3 - (st[x.id] || 0))}</em></button>`).join('')).join('');
     $('#mt').onclick = async () => { if (await ensureMic()) { S.testing = true; $('#live').textContent = '…çal'; } };
-    $('#sens').oninput = e => { S.sens = +e.target.value; };
     $('#oct').onchange = e => { S.oct = e.target.checked; };
     document.querySelectorAll('.item').forEach(b => { b.onclick = () => open(b.dataset.id); });
   }
