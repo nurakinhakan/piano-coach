@@ -121,18 +121,21 @@ if (typeof document !== 'undefined') (function () {
       const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
       an = ctx.createAnalyser(); an.fftSize = 4096; buf = new Float32Array(4096);
       ctx.createMediaStreamSource(st).connect(an);
+      navigator.wakeLock?.request('screen').catch(() => {});
       S.mic = true; loop(); return true;
     } catch (e) { toast('Mikrofon açılamadı. Tarayıcı ayarlarından izin ver (sayfa https ile açılmalı).'); return false; }
   }
+  const LOG = []; let lastR = 0;
+  const logLine = t => { LOG.push((performance.now() / 1000).toFixed(2) + ' ' + t + ' seviye=' + (lastR * 1000).toFixed(1)); if (LOG.length > 120) LOG.shift(); const p = $('#log'); if (p) p.textContent = LOG.slice(-25).join('\n'); };
   const gate = createNoteGate();
   function loop() {
     an.getFloatTimeDomainData(buf);
     const recent = buf.subarray(buf.length - 2048);
     let e = 0; for (const v of recent) e += v * v;
     const r = Math.sqrt(e / recent.length), hz = detectPitch(recent, ctx.sampleRate);
-    const midi = gate(hz === null ? null : hzToMidi(hz), r);
+    lastR = r; const midi = gate(hz === null ? null : hzToMidi(hz), r);
     if (S.mute) { /* Dinle sırasında kendi sesimizi duymayalım */ } else if (midi !== null && midi >= 36 && midi <= 96) {
-      if (S.testing) { const l = $('#live'); if (l) l.textContent = labM(midi); }
+      if (S.testing) { const l = $('#live'); if (l) l.textContent = labM(midi); logLine('duyulan=' + labM(midi)); }
       handle(midi, performance.now() - 60); // ~60 ms: 3 kare onayı + pencere gecikmesi
     }
     if (S.testing) { const m = $('#lv'); if (m) m.style.width = Math.min(100, Math.sqrt(r) * 300) + '%'; }
@@ -143,11 +146,17 @@ if (typeof document !== 'undefined') (function () {
   function playNotes(onStep, done) {
     ctx = ctx || new (window.AudioContext || window.webkitAudioContext)(); ctx.resume();
     stopAll(); S.mute = true; const t0 = ctx.currentTime + 0.1, sp = 60 / bpm;
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 3500; lp.connect(ctx.destination);
     P.notes.forEach((n, i) => {
-      const o = ctx.createOscillator(), g = ctx.createGain(), a = t0 + n.t * sp, e = a + Math.max(0.15, n.b * sp * 0.95);
-      o.type = 'triangle'; o.frequency.value = 440 * Math.pow(2, (n.m - 69) / 12);
-      g.gain.setValueAtTime(0.0001, a); g.gain.exponentialRampToValueAtTime(0.35, a + 0.01); g.gain.exponentialRampToValueAtTime(0.001, e);
-      o.connect(g).connect(ctx.destination); o.start(a); o.stop(e + 0.05);
+      const a = t0 + n.t * sp, end = a + Math.max(0.2, n.b * sp * 0.95), f0 = 440 * Math.pow(2, (n.m - 69) / 12);
+      // shortcut: sentez; gerçek piyano örnekleri daha iyi olur, sonra
+      [[1, 0.5], [2, 0.28], [3, 0.14], [4, 0.07], [5, 0.04]].forEach(([k, amp], j) => {
+        const o = ctx.createOscillator(), g = ctx.createGain(), dec = end + 0.25 - j * 0.04;
+        o.type = 'sine'; o.frequency.value = f0 * k * (1 + (j ? 0.0004 * j : 0)); // hafif gerginlik: tel gibi
+        g.gain.setValueAtTime(0.0001, a); g.gain.exponentialRampToValueAtTime(amp * 0.5, a + 0.006);
+        g.gain.exponentialRampToValueAtTime(amp * 0.12, a + 0.25 + 0.3 / k); g.gain.exponentialRampToValueAtTime(0.0001, dec);
+        o.connect(g).connect(lp); o.start(a); o.stop(dec + 0.05);
+      });
       timers.push(setTimeout(() => onStep(i), 100 + n.t * sp * 1000));
     });
     timers.push(setTimeout(() => { S.mute = false; done(); }, 100 + P.total * sp * 1000 + 400));
@@ -163,10 +172,12 @@ if (typeof document !== 'undefined') (function () {
       <div class="row"><button id="mt">Mikrofonu test et</button><span id="live" class="live">–</span></div>
       <div class="meter"><i id="lv"></i></div>
       <label><input id="oct" type="checkbox" ${S.oct ? 'checked' : ''}> Oktav fark etmesin (yalnız nota adı)</label>
+      <pre id="log" class="log"></pre><button id="cp">Kaydı kopyala</button>
       <small>Klavyeyi telefona yakın tut, sessiz bir ortamda çal. Tek tek notalar duyulur; aynı anda basılan akorlar algılanmaz.</small></div>` +
       GROUPS.map(g => `<h2>${g}</h2>` + ITEMS.filter(x => x.g === g).map(x =>
         `<button class="item${x === next ? ' next' : ''}" data-id="${x.id}"><span>${x.title}<small>${x.sub}</small></span><em>${'★'.repeat(st[x.id] || 0)}${'☆'.repeat(3 - (st[x.id] || 0))}</em></button>`).join('')).join('');
     $('#mt').onclick = async () => { if (await ensureMic()) { S.testing = true; $('#live').textContent = '…çal'; } };
+    $('#cp').onclick = () => navigator.clipboard?.writeText(LOG.join('\n')).then(() => toast('Kopyalandı'), () => toast('Kopyalanamadı'));
     $('#oct').onchange = e => { S.oct = e.target.checked; };
     document.querySelectorAll('.item').forEach(b => { b.onclick = () => open(b.dataset.id); });
   }
@@ -242,7 +253,7 @@ if (typeof document !== 'undefined') (function () {
         while (R && !R.done && R.i < P.notes.length) {
           const n = P.notes[R.i], w = n.b >= 1 ? 0.5 * spb : 0.6 * n.b * spb + 100;
           if (now <= R.t0 + n.t * spb + w) break;
-          R.miss.push(R.i); R.clean = false; mark(R.i, 'miss'); next();
+          logLine('KAÇTI beklenen=' + lab(n.n)); R.miss.push(R.i); R.clean = false; mark(R.i, 'miss'); next();
         }
       }, 40);
     } else $('#cnt').textContent = 'Çal!';
@@ -251,6 +262,7 @@ if (typeof document !== 'undefined') (function () {
 
   function handle(m, t) {
     if (!R || R.done) return;
+    logLine('duyulan=' + labM(m) + ' beklenen=' + lab(P.notes[R.i].n));
     if (S.mode === 'tempo' && t < R.t0 - spb * 0.6) return; // sayım sırasında
     const n = P.notes[R.i], i = R.i, ok = S.oct ? m % 12 === n.m % 12 : m === n.m;
     if (ok) {
