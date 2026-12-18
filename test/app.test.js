@@ -1,5 +1,5 @@
 const test = require('node:test'), assert = require('node:assert');
-const { midiOf, lab, parse, detectPitch, createNoteGate, hzToMidi, ITEMS } = require('../app.js');
+const { midiOf, lab, parse, detectPitch, detectPitchLow, topPeaks, createNoteGate, hzToMidi, ITEMS } = require('../app.js');
 
 const tone = (f, sr, harm = [1, .5, .3]) => Float32Array.from({ length: 2048 }, (_, i) => harm.reduce((s, a, k) => s + a * Math.sin(2 * Math.PI * f * (k + 1) * i / sr), 0) * .2);
 
@@ -35,4 +35,22 @@ test('nota kapısı: 3 kare onay, sönmeyi yok say, yeni vuruşu say', () => {
 test('zayıf telefon mikrofonu (rms ~0.002) algılanır', () => {
   const f = 261.63, sr = 44100, b = Float32Array.from({ length: 2048 }, (_, i) => 0.003 * Math.sin(2 * Math.PI * f * i / sr));
   assert.equal(hzToMidi(detectPitch(b, sr)), 60);
+});
+
+const tone4 = (f, sr, h) => Float32Array.from({ length: 4096 }, (_, i) => h.reduce((s, a, k) => s + a * Math.sin(2 * Math.PI * f * (k + 1) * i / sr), 0) * .1);
+test('alçak notalar C2..Fa2 (60-95 Hz), zayıf temel ses dahil', () => {
+  for (const sr of [44100, 48000]) for (const n of ['C2', 'C#2', 'D2', 'E2', 'F2']) for (const h of [[1, .5, .3], [.2, 1, .7, .4], [0, 1, .7, .5]]) {
+    const m = midiOf(n), f = 440 * 2 ** ((m - 69) / 12);
+    assert.equal(hzToMidi(detectPitchLow(tone4(f, sr, h), sr)), m, `${n} @${sr} ${h}`);
+  }
+});
+test('alçak aşama normal notaları bozmaz (Do3-Do6)', () => {
+  for (const n of ['C3', 'G3', 'C4', 'A4', 'C6']) {
+    const m = midiOf(n), f = 440 * 2 ** ((m - 69) / 12);
+    assert.equal(hzToMidi(detectPitchLow(tone4(f, 44100, [1, .5, .3]), 44100)), m, n);
+  }
+});
+test('topPeaks: harmoniklerin frekansını verir', () => {
+  const p = topPeaks(tone4(220, 44100, [1, .6, .3]), 44100).map(x => x[0]);
+  for (const f of [220, 440, 660]) assert.ok(p.some(x => Math.abs(x - f) < 6), 'tepe ' + f + ' ' + p);
 });

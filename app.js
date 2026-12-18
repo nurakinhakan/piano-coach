@@ -21,12 +21,13 @@ function parse(seq) {
   return { notes, total: t };
 }
 
-// YIN perde bulucu, 90-1100 Hz (G2-C6). buf: son 2048 örnek. Hz ya da null.
-function detectPitch(buf, sampleRate) {
+// YIN perde bulucu. Varsayılan 90-1100 Hz (Fa♯2-Do6), buf: son 2048 örnek. Hz ya da null.
+function detectPitch(buf, sampleRate, minHz = 90, maxHz = 1100) { return yinCore(buf, sampleRate, minHz, maxHz).hz; }
+function yinCore(buf, sampleRate, minHz, maxHz) {
   let energy = 0;
   for (const v of buf) energy += v * v;
-  if (Math.sqrt(energy / buf.length) < 0.0007) return null;
-  const min = Math.floor(sampleRate / 1100), max = Math.ceil(sampleRate / 90), size = buf.length - max - 1;
+  if (Math.sqrt(energy / buf.length) < 0.0007) return { hz: null, d: 1 };
+  const min = Math.floor(sampleRate / maxHz), max = Math.ceil(sampleRate / minHz), size = buf.length - max - 1;
   const d = [1];
   for (let tau = 1, sum = 0; tau <= max + 1; tau++) {
     let diff = 0;
@@ -38,9 +39,9 @@ function detectPitch(buf, sampleRate) {
     if (d[t] >= 0.15) continue;
     while (t < max && d[t + 1] < d[t]) t++;
     const a = d[t - 1], b = d[t], c = d[t + 1], curve = a - 2 * b + c;
-    return sampleRate / (t + (curve ? (a - c) / (2 * curve) : 0));
+    return { hz: sampleRate / (t + (curve ? (a - c) / (2 * curve) : 0)), d: b };
   }
-  return null;
+  return { hz: null, d: 1 };
 }
 // Bir vuruş = bir nota. Aynı nota ancak gerçek sessizlik ya da yeni ses artışından sonra tekrar sayılır.
 // shortcut: sabit ses/kare eşikleri; gerçek klavyede nota ikilenir ya da kaçarsa ayarla.
@@ -62,6 +63,34 @@ function createNoteGate() {
     last = midi; age = 0; low = rms; struck = 0;
     return midi;
   };
+}
+// Alçak notalar (60-95 Hz) 4096 örneklik pencere ister. Normal aşama bunların harmoniğini görürse alçak sonuç kazanır.
+function detectPitchLow(buf4096, sampleRate) {
+  const H = yinCore(buf4096.subarray(buf4096.length - 2048), sampleRate, 90, 1100), L = yinCore(buf4096, sampleRate, 60, 95);
+  if (!L.hz) return H.hz;
+  if (!H.hz) return L.hz;
+  const r = H.hz / L.hz, n = Math.round(r);
+  // shortcut: eşik (0.08) sentetik sesle; gerçek klavye kaydıyla ayarla
+  return H.d > 0.08 && n >= 2 && n <= 5 && Math.abs(r - n) < 0.04 * n ? L.hz : H.hz;
+}
+// Hann pencereli FFT, en güçlü n tepe: [[Hz, göreli seviye]]. Yalnız kayıt için.
+function topPeaks(buf, sr, count = 5) {
+  const N = 16384, re = new Float64Array(N), im = new Float64Array(N), n = Math.min(buf.length, 4096), off = buf.length - n;
+  for (let i = 0; i < n; i++) re[i] = buf[off + i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1)));
+  for (let i = 1, j = 0; i < N; i++) { let b = N >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { [re[i], re[j]] = [re[j], re[i]]; } }
+  for (let len = 2; len <= N; len <<= 1) {
+    const a = -2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a);
+    for (let i = 0; i < N; i += len) for (let k = 0, cr = 1, ci = 0; k < len / 2; k++) {
+      const u = i + k, v = u + len / 2, tr = re[v] * cr - im[v] * ci, ti = re[v] * ci + im[v] * cr;
+      re[v] = re[u] - tr; im[v] = im[u] - ti; re[u] += tr; im[u] += ti;
+      const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+    }
+  }
+  const mag = []; let mx = 0;
+  for (let k = 1; k < N / 2; k++) { mag[k] = Math.hypot(re[k], im[k]); if (k * sr / N < 3000 && mag[k] > mx) mx = mag[k]; }
+  const peaks = [];
+  for (let k = 2; k < N / 2 - 1 && k * sr / N < 3000; k++) if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1] && mag[k] > 0.05 * mx) peaks.push([k * sr / N, mag[k] / mx]);
+  return peaks.sort((a, b) => b[1] - a[1]).slice(0, count).sort((a, b) => a[0] - b[0]);
 }
 const hzToMidi = f => Math.round(69 + 12 * Math.log2(f / 440));
 
@@ -99,7 +128,7 @@ const ITEMS = [
 
 const GROUPS = ['Başlangıç', 'Orta', 'İleri', 'Parçalar'];
 
-if (typeof module !== 'undefined') module.exports = { midiOf, lab, labM, parse, detectPitch, createNoteGate, hzToMidi, ITEMS };
+if (typeof module !== 'undefined') module.exports = { midiOf, lab, labM, parse, detectPitch, detectPitchLow, topPeaks, createNoteGate, hzToMidi, ITEMS };
 
 // ---------- arayüz ----------
 if (typeof document !== 'undefined') (function () {
@@ -125,18 +154,24 @@ if (typeof document !== 'undefined') (function () {
       S.mic = true; loop(); return true;
     } catch (e) { toast('Mikrofon açılamadı. Tarayıcı ayarlarından izin ver (sayfa https ile açılmalı).'); return false; }
   }
-  const LOG = []; let lastR = 0;
-  const logLine = t => { LOG.push((performance.now() / 1000).toFixed(2) + ' ' + t + ' seviye=' + (lastR * 1000).toFixed(1)); if (LOG.length > 120) LOG.shift(); const p = $('#log'); if (p) p.textContent = LOG.slice(-25).join('\n'); };
+  const LOG = []; let lastR = 0, lastHz = 0, lastPeaks = '';
+  const logLine = t => { LOG.push((performance.now() / 1000).toFixed(2) + ' ' + t + ' hz=' + Math.round(lastHz) + ' seviye=' + (lastR * 1000).toFixed(1) + ' pik=' + lastPeaks); if (LOG.length > 120) LOG.shift(); const p = $('#log'); if (p) p.textContent = LOG.slice(-25).join('\n'); };
   const gate = createNoteGate();
+  let slow = 0, onsetT = 0;
   function loop() {
     an.getFloatTimeDomainData(buf);
     const recent = buf.subarray(buf.length - 2048);
     let e = 0; for (const v of recent) e += v * v;
-    const r = Math.sqrt(e / recent.length), hz = detectPitch(recent, ctx.sampleRate);
+    const r = Math.sqrt(e / recent.length), now = performance.now();
+    if (r > 0.001 && r > slow * 1.8 + 0.002 && now - onsetT > 150) onsetT = now; // vuruş anı: enerji artışı
+    slow = slow * 0.92 + r * 0.08;
+    const hz = r < 0.0007 ? null : detectPitchLow(buf, ctx.sampleRate);
     lastR = r; const midi = gate(hz === null ? null : hzToMidi(hz), r);
     if (S.mute) { /* Dinle sırasında kendi sesimizi duymayalım */ } else if (midi !== null && midi >= 36 && midi <= 96) {
-      if (S.testing) { const l = $('#live'); if (l) l.textContent = labM(midi); logLine('duyulan=' + labM(midi)); }
-      handle(midi, performance.now() - 60); // ~60 ms: 3 kare onayı + pencere gecikmesi
+      if (S.testing) { const l = $('#live'); if (l) l.textContent = labM(midi); }
+      lastHz = hz; lastPeaks = topPeaks(buf, ctx.sampleRate).map(p => Math.round(p[0]) + ':' + p[1].toFixed(2)).join(' ');
+      if (S.testing) logLine('duyulan=' + labM(midi));
+      handle(midi, now - onsetT < 400 ? onsetT : now - 80);
     }
     if (S.testing) { const m = $('#lv'); if (m) m.style.width = Math.min(100, Math.sqrt(r) * 300) + '%'; }
     requestAnimationFrame(loop);
