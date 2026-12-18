@@ -73,8 +73,8 @@ function detectPitchLow(buf4096, sampleRate) {
   // shortcut: eşik (0.08) sentetik sesle; gerçek klavye kaydıyla ayarla
   return H.d > 0.08 && n >= 2 && n <= 5 && Math.abs(r - n) < 0.04 * n ? L.hz : H.hz;
 }
-// Hann pencereli FFT, en güçlü n tepe: [[Hz, göreli seviye]]. Yalnız kayıt için.
-function topPeaks(buf, sr, count = 5) {
+// Hann pencereli, 16384'e sıfırla doldurulmuş FFT genlikleri.
+function spectrum(buf) {
   const N = 16384, re = new Float64Array(N), im = new Float64Array(N), n = Math.min(buf.length, 4096), off = buf.length - n;
   for (let i = 0; i < n; i++) re[i] = buf[off + i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1)));
   for (let i = 1, j = 0; i < N; i++) { let b = N >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { [re[i], re[j]] = [re[j], re[i]]; } }
@@ -86,11 +86,29 @@ function topPeaks(buf, sr, count = 5) {
       const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
     }
   }
-  const mag = []; let mx = 0;
-  for (let k = 1; k < N / 2; k++) { mag[k] = Math.hypot(re[k], im[k]); if (k * sr / N < 3000 && mag[k] > mx) mx = mag[k]; }
+  const mag = new Float64Array(N / 2); for (let k = 1; k < N / 2; k++) mag[k] = Math.hypot(re[k], im[k]);
+  return mag;
+}
+// En güçlü n tepe: [[Hz, göreli seviye]]. Yalnız kayıt için.
+function topPeaks(buf, sr, count = 5) {
+  const mag = spectrum(buf), N = 2 * mag.length; let mx = 0;
+  for (let k = 1; k < mag.length && k * sr / N < 3000; k++) if (mag[k] > mx) mx = mag[k];
   const peaks = [];
-  for (let k = 2; k < N / 2 - 1 && k * sr / N < 3000; k++) if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1] && mag[k] > 0.05 * mx) peaks.push([k * sr / N, mag[k] / mx]);
+  for (let k = 2; k < mag.length - 1 && k * sr / N < 3000; k++) if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1] && mag[k] > 0.05 * mx) peaks.push([k * sr / N, mag[k] / mx]);
   return peaks.sort((a, b) => b[1] - a[1]).slice(0, count).sort((a, b) => a[0] - b[0]);
+}
+// Küçük klavye hoparlörü alçak notada ana sesi vermez; YIN 2. ya da 3. harmoniği seçebilir (Do3 -> Sol4).
+// Bulunan nota m0'ın bir/oktav/oniki+yedi/iki oktav altı, harmonik toplamıyla daha iyi açıklanıyorsa onu seç.
+// shortcut: 1.25 eşiği sentetik sesle; gerçek klavye kaydıyla ayarla.
+function refineMidi(buf, sr, m0) {
+  const mag = spectrum(buf), N = 2 * mag.length;
+  const E = f => { const lo = Math.max(1, Math.floor(f * 0.97 * N / sr)), hi = Math.min(mag.length - 1, Math.ceil(f * 1.03 * N / sr)); let m = 0; for (let k = lo; k <= hi; k++) if (mag[k] > m) m = mag[k]; return m; };
+  let ref = 0; for (let k = 1; k < mag.length && k * sr / N < 3000; k++) if (mag[k] > ref) ref = mag[k];
+  if (!ref) return m0;
+  const score = m => { const f = 440 * Math.pow(2, (m - 69) / 12); let s = 0; for (let k = 1; k <= 6 && f * k < 3000; k++) s += Math.sqrt(E(f * k) / ref); return s; };
+  let best = m0, bs = score(m0);
+  for (const d of [12, 19, 24]) { const c = m0 - d; if (c < 36) continue; const sc = score(c); if (sc > bs * 1.25) { best = c; bs = sc; } }
+  return best;
 }
 const hzToMidi = f => Math.round(69 + 12 * Math.log2(f / 440));
 
@@ -128,7 +146,7 @@ const ITEMS = [
 
 const GROUPS = ['Başlangıç', 'Orta', 'İleri', 'Parçalar'];
 
-if (typeof module !== 'undefined') module.exports = { midiOf, lab, labM, parse, detectPitch, detectPitchLow, topPeaks, createNoteGate, hzToMidi, ITEMS };
+if (typeof module !== 'undefined') module.exports = { midiOf, lab, labM, parse, detectPitch, detectPitchLow, topPeaks, refineMidi, createNoteGate, hzToMidi, ITEMS };
 
 // ---------- arayüz ----------
 if (typeof document !== 'undefined') (function () {
@@ -154,7 +172,7 @@ if (typeof document !== 'undefined') (function () {
       S.mic = true; loop(); return true;
     } catch (e) { toast('Mikrofon açılamadı. Tarayıcı ayarlarından izin ver (sayfa https ile açılmalı).'); return false; }
   }
-  const LOG = []; let lastR = 0, lastHz = 0, lastPeaks = '';
+  const LOG = []; let lastR = 0, lastHz = 0, lastPeaks = '', rawLabel = '';
   const logLine = t => { LOG.push((performance.now() / 1000).toFixed(2) + ' ' + t + ' hz=' + Math.round(lastHz) + ' seviye=' + (lastR * 1000).toFixed(1) + ' pik=' + lastPeaks); if (LOG.length > 120) LOG.shift(); const p = $('#log'); if (p) p.textContent = LOG.slice(-25).join('\n'); };
   const gate = createNoteGate();
   let slow = 0, onsetT = 0;
@@ -166,11 +184,13 @@ if (typeof document !== 'undefined') (function () {
     if (r > 0.001 && r > slow * 1.8 + 0.002 && now - onsetT > 150) onsetT = now; // vuruş anı: enerji artışı
     slow = slow * 0.92 + r * 0.08;
     const hz = r < 0.0007 ? null : detectPitchLow(buf, ctx.sampleRate);
-    lastR = r; const midi = gate(hz === null ? null : hzToMidi(hz), r);
+    const m0 = hz === null ? null : hzToMidi(hz), mr = m0 === null ? null : refineMidi(buf, ctx.sampleRate, m0);
+    rawLabel = m0 === null ? '' : (mr !== m0 ? 'yin=' + labM(m0) + '→' : 'yin ');
+    lastR = r; const midi = gate(mr, r);
     if (S.mute) { /* Dinle sırasında kendi sesimizi duymayalım */ } else if (midi !== null && midi >= 36 && midi <= 96) {
       if (S.testing) { const l = $('#live'); if (l) l.textContent = labM(midi); }
       lastHz = hz; lastPeaks = topPeaks(buf, ctx.sampleRate).map(p => Math.round(p[0]) + ':' + p[1].toFixed(2)).join(' ');
-      if (S.testing) logLine('duyulan=' + labM(midi));
+      if (S.testing) logLine(rawLabel + 'duyulan=' + labM(midi));
       handle(midi, now - onsetT < 400 ? onsetT : now - 80);
     }
     if (S.testing) { const m = $('#lv'); if (m) m.style.width = Math.min(100, Math.sqrt(r) * 300) + '%'; }

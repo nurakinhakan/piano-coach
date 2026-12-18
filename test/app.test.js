@@ -1,5 +1,5 @@
 const test = require('node:test'), assert = require('node:assert');
-const { midiOf, lab, parse, detectPitch, detectPitchLow, topPeaks, createNoteGate, hzToMidi, ITEMS } = require('../app.js');
+const { midiOf, lab, parse, detectPitch, detectPitchLow, topPeaks, refineMidi, createNoteGate, hzToMidi, ITEMS } = require('../app.js');
 
 const tone = (f, sr, harm = [1, .5, .3]) => Float32Array.from({ length: 2048 }, (_, i) => harm.reduce((s, a, k) => s + a * Math.sin(2 * Math.PI * f * (k + 1) * i / sr), 0) * .2);
 
@@ -53,4 +53,18 @@ test('alçak aşama normal notaları bozmaz (Do3-Do6)', () => {
 test('topPeaks: harmoniklerin frekansını verir', () => {
   const p = topPeaks(tone4(220, 44100, [1, .6, .3]), 44100).map(x => x[0]);
   for (const f of [220, 440, 660]) assert.ok(p.some(x => Math.abs(x - f) < 6), 'tepe ' + f + ' ' + p);
+});
+
+const noisy = (f, sr, h, noise = .3) => { const b = tone4(f, sr, h); return b.map(v => v + (Math.random() - .5) * noise * 0.1); };
+test('harmonik düzeltme: 3. harmoniği baskın alçak nota (Do3 -> Sol4 hatası) düzelir', () => {
+  for (const [n, wrong] of [['C3', 67], ['D3', 69], ['F3', 72], ['C4', 79]]) {
+    const m = midiOf(n), f = 440 * 2 ** ((m - 69) / 12);
+    for (const h of [[.05, .3, 1, .25, .15], [0, .4, 1, .3, .2, .1]]) assert.equal(refineMidi(noisy(f, 44100, h), 44100, wrong), m, n + ' ' + h);
+  }
+});
+test('harmonik düzeltme: doğru bulunmuş notayı bozmaz', () => {
+  for (const n of ['C3', 'G3', 'C4', 'E4', 'A4', 'C5']) {
+    const m = midiOf(n), f = 440 * 2 ** ((m - 69) / 12);
+    for (const h of [[1, .5, .3], [.3, 1, .6, .3], [.1, .3, 1, .25]]) assert.equal(refineMidi(noisy(f, 44100, h), 44100, m), m, n + ' ' + h);
+  }
 });
