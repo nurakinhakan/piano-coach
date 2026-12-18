@@ -143,7 +143,7 @@ if (typeof document !== 'undefined') (function () {
     set(id, s) { try { const d = this.get(); d[id] = Math.max(d[id] || 0, s); localStorage.pc = JSON.stringify(d); } catch (e) { /* özel mod */ } }
   };
   const S = { oct: false, mode: 'wait', mic: false, testing: false, mute: false };
-  let ctx, an, buf, R = null, cur = null, P = null, X = [], spb = 1000, bpm = 60, timers = [], tick = null;
+  let ctx, an, buf, mstream, raf, R = null, cur = null, P = null, X = [], spb = 1000, bpm = 60, timers = [], tick = null;
 
   function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = !msg; if (msg) setTimeout(() => { t.hidden = true; }, 5000); }
 
@@ -154,7 +154,7 @@ if (typeof document !== 'undefined') (function () {
       ctx = ctx || new (window.AudioContext || window.webkitAudioContext)(); await ctx.resume();
       const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
       an = ctx.createAnalyser(); an.fftSize = 4096; buf = new Float32Array(4096);
-      ctx.createMediaStreamSource(st).connect(an);
+      mstream = st; ctx.createMediaStreamSource(st).connect(an);
       navigator.wakeLock?.request('screen').catch(() => {});
       S.mic = true; loop(); return true;
     } catch (e) { toast('Mikrofon açılamadı. Tarayıcı ayarlarından izin ver (sayfa https ile açılmalı).'); return false; }
@@ -179,9 +179,14 @@ if (typeof document !== 'undefined') (function () {
       handle(midi, now - onsetT < 400 ? onsetT : now - 80);
     }
     if (S.testing) { const m = $('#lv'); if (m) m.style.width = Math.min(100, Math.sqrt(r) * 300) + '%'; }
-    requestAnimationFrame(loop);
+    raf = requestAnimationFrame(loop);
   }
 
+  function stopMic() {
+    if (!S.mic) return; cancelAnimationFrame(raf); mstream.getTracks().forEach(t => t.stop()); S.mic = false; S.testing = false;
+    if (R && $('#go')) abort(); const l = $('#live'); if (l) l.textContent = '–'; const m = $('#lv'); if (m) m.style.width = '0'; micBtn();
+  }
+  function micBtn() { const b = $('#mt'); if (b) b.textContent = S.mic ? 'Mikrofonu kapat' : 'Mikrofonu test et'; }
   // --- ses çalma (Dinle) ---
   function playNotes(onStep, done) {
     ctx = ctx || new (window.AudioContext || window.webkitAudioContext)(); ctx.resume();
@@ -216,7 +221,8 @@ if (typeof document !== 'undefined') (function () {
       <small>Klavyeyi telefona yakın tut, sessiz bir ortamda çal. Tek tek notalar duyulur; aynı anda basılan akorlar algılanmaz.</small></div>` +
       GROUPS.map(g => `<h2>${g}</h2>` + ITEMS.filter(x => x.g === g).map(x =>
         `<button class="item${x === next ? ' next' : ''}" data-id="${x.id}"><span>${x.title}<small>${x.sub}</small></span><em>${'★'.repeat(st[x.id] || 0)}${'☆'.repeat(3 - (st[x.id] || 0))}</em></button>`).join('')).join('');
-    $('#mt').onclick = async () => { if (await ensureMic()) { S.testing = true; $('#live').textContent = '…çal'; } };
+    micBtn();
+    $('#mt').onclick = async () => { if (S.mic) return stopMic(); if (await ensureMic()) { S.testing = true; $('#live').textContent = '…çal'; micBtn(); } };
     $('#cp').onclick = () => navigator.clipboard?.writeText(LOG.join('\n')).then(() => toast('Kopyalandı'), () => toast('Kopyalanamadı'));
     $('#oct').onchange = e => { S.oct = e.target.checked; };
     document.querySelectorAll('.item').forEach(b => { b.onclick = () => open(b.dataset.id); });
@@ -258,12 +264,14 @@ if (typeof document !== 'undefined') (function () {
       <div class="row"><button id="ls">▶ Dinle</button><button id="go" class="pri">Başla</button></div>
       <div class="row"><button class="chip" data-m="wait">Bekle</button><button class="chip" data-m="tempo">Tempo</button>
         <button id="bm">−</button><span id="bv"></span><button id="bp">+</button></div>
-      <small id="mh"></small>`;
+      <div class="row"><button id="mc"></button></div><small id="mh"></small>`;
     const sync = () => {
       document.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.m === S.mode));
       $('#bv').textContent = bpm + ' bpm'; $('#bm').hidden = $('#bp').hidden = $('#bv').hidden = false;
       $('#mh').textContent = S.mode === 'wait' ? 'Bekle: doğru notayı çalana kadar bekler. Önce bununla öğren.' : 'Tempo: 4 vuruş sayımdan sonra mavi çizgiyle birlikte çal. Erken/geç ölçülür.';
     };
+    const mc = () => { $('#mc').textContent = S.mic ? '🎤 Mikrofon açık · kapat' : '🎤 Mikrofon kapalı · aç'; };
+    mc(); $('#mc').onclick = async () => { if (S.mic) stopMic(); else await ensureMic(); mc(); };
     sync();
     $('#bk').onclick = home;
     document.querySelectorAll('.chip').forEach(c => { c.onclick = () => { if (!R) { S.mode = c.dataset.m; sync(); } }; });
@@ -346,5 +354,6 @@ if (typeof document !== 'undefined') (function () {
     $('#bk').onclick = home; $('#again').onclick = () => open(cur.id); if (nx) $('#nx').onclick = () => open(nx.id);
   }
 
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopMic(); });
   home();
 })();
